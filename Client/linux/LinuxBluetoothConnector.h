@@ -16,6 +16,7 @@ public:
 	virtual bool isConnected() noexcept;
 	virtual std::vector<BluetoothDevice> getConnectedDevices() noexcept(false);
 	virtual SonyProtocolVersion getProtocolVersion() noexcept;
+	bool waitForData(int timeoutMs) noexcept override;
 
 
 private:

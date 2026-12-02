@@ -15,6 +15,7 @@ BluetoothWrapper::BluetoothWrapper(BluetoothWrapper&& other) noexcept
 	this->_connector.swap(other._connector);
 	this->_seqNumber = other._seqNumber;
 	this->_leftoverBytes = std::move(other._leftoverBytes);
+	this->_notificationHandler = std::move(other._notificationHandler);
 }
 
 BluetoothWrapper& BluetoothWrapper::operator=(BluetoothWrapper&& other) noexcept
@@ -25,6 +26,7 @@ BluetoothWrapper& BluetoothWrapper::operator=(BluetoothWrapper&& other) noexcept
 	this->_connector.swap(other._connector);
 	this->_seqNumber = other._seqNumber;
 	this->_leftoverBytes = std::move(other._leftoverBytes);
+	this->_notificationHandler = std::move(other._notificationHandler);
 
 	return *this;
 }
@@ -70,6 +72,28 @@ void BluetoothWrapper::disconnect() noexcept
 #endif
 }
 
+
+void BluetoothWrapper::setNotificationHandler(NotificationHandler handler)
+{
+	std::lock_guard guard(this->_connectorMtx);
+	this->_notificationHandler = std::move(handler);
+}
+
+int BluetoothWrapper::pumpNotifications(int timeoutMs)
+{
+	std::unique_lock lock(this->_connectorMtx, std::try_to_lock);
+	if (!lock.owns_lock() || !this->_connector->isConnected())
+		return 0;
+
+	int frames = 0;
+	while (frames < MAX_FRAMES_PER_TRANSACTION
+		&& (!this->_leftoverBytes.empty() || this->_connector->waitForData(frames == 0 ? timeoutMs : 0)))
+	{
+		this->_readMessage();
+		frames++;
+	}
+	return frames;
+}
 
 std::vector<BluetoothDevice> BluetoothWrapper::getConnectedDevices()
 {
@@ -204,6 +228,9 @@ CommandSerializer::Message BluetoothWrapper::_readMessage()
 	{
 		auto ack = CommandSerializer::packageDataForBt({}, DATA_TYPE::ACK, (unsigned char)(1 - msg.seqNumber));
 		this->_connector->send(ack.data(), ack.size());
+
+		if (this->_notificationHandler)
+			this->_notificationHandler(msg.payload, msg.dataType);
 	}
 
 	return msg;

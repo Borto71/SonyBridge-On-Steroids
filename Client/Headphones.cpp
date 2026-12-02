@@ -26,7 +26,7 @@ bool Headphones::getAmbientSoundControl()
 bool Headphones::isFocusOnVoiceAvailable()
 {
 	std::lock_guard guard(this->_propertyMtx);
-	return this->_ambientSoundControl.current && this->_asmLevel.current > MINIMUM_VOICE_FOCUS_STEP;
+	return this->_ambientSoundControl.current && this->_ambientMode.current && this->_asmLevel.current > MINIMUM_VOICE_FOCUS_STEP;
 }
 
 void Headphones::setFocusOnVoice(bool val)
@@ -50,10 +50,37 @@ bool Headphones::isSetAsmLevelAvailable()
 void Headphones::setAsmLevel(int val)
 {
 	std::lock_guard guard(this->_propertyMtx);
-	this->_asmLevel.desired = std::clamp(val, 0, 20);
+	val = std::clamp(val, 0, 20);
+	this->_ambientMode.desired = val > 0;
+	// Noise Cancelling keeps the stored ambient level: the headset ignores the level byte in NC anyway.
+	if (val > 0) this->_asmLevel.desired = val;
 }
 
 int Headphones::getAsmLevel()
+{
+	std::lock_guard guard(this->_propertyMtx);
+	return this->_ambientMode.current ? this->_asmLevel.current : 0;
+}
+
+void Headphones::setAmbientMode(bool ambient)
+{
+	std::lock_guard guard(this->_propertyMtx);
+	this->_ambientMode.desired = ambient;
+}
+
+bool Headphones::isAmbientMode()
+{
+	std::lock_guard guard(this->_propertyMtx);
+	return this->_ambientMode.current;
+}
+
+void Headphones::setAmbientLevel(int level)
+{
+	std::lock_guard guard(this->_propertyMtx);
+	this->_asmLevel.desired = std::clamp(level, 0, 20);
+}
+
+int Headphones::getAmbientLevel()
 {
 	std::lock_guard guard(this->_propertyMtx);
 	return this->_asmLevel.current;
@@ -460,8 +487,7 @@ void Headphones::requestAmbientState()
 {
 	// The NCASM inquired-type differs by protocol generation (v2=0x17, v1=0x02), and so does the reply
 	// layout. Sending the wrong one is what left v1 devices (WH-1000XM4) without valid handshake traffic.
-	auto protocolVersion = this->_conn.getProtocolVersion();
-	if (protocolVersion == SonyProtocolVersion::V2)
+	if (this->_conn.getProtocolVersion() == SonyProtocolVersion::V2)
 	{
 		// GET: 66 17  ->  RET: 67 17 01 <effect> <settingType 0=NC/1=Ambient> <voice> <level>
 		// Match the sub-type too: 0x67 also carries unsolicited notifications with a different layout,
@@ -470,52 +496,94 @@ void Headphones::requestAmbientState()
 		// UI back to Off (issue #11). It reports the same first seven bytes (plus two trailing ones) under
 		// inquired type 0x19, verified on fw 3.1.5 (marconvcm/sony-device-center#74).
 		unsigned char inquired = this->_isWh1000Xm6() ? V2Command::NCASM_TYPE_XM6 : V2Command::NCASM_TYPE;
-		auto resp = this->_conn.sendCommandAndReadResponse({ 0x66, (char)inquired }, 0x67, inquired);
-		// Byte [2] is always 01 in a real reply; anything else (like the XM6's zeroed 0x17 answer) is not state.
-		if (resp.size() >= 7 && resp[2] == 0x01)
-		{
-			bool on = resp[3] != 0;
-			bool ambient = resp[4] != 0;
-			bool voice = resp[5] != 0;
-			int level = (unsigned char)resp[6];
-			std::lock_guard guard(this->_propertyMtx);
-			// A change the user just made may not be on the wire yet - the UI writes the desired values
-			// and only then queues the send - and this reply was produced before it. Adopting it would
-			// both revert the user's choice and clear the pending change (isChanged() goes false), so the
-			// command would never be sent at all. Leave everything alone until setChanges() has flushed it.
-			if (this->_ambientSoundControl.isFulfilled() && this->_asmLevel.isFulfilled() && this->_focusOnVoice.isFulfilled())
-			{
-				// Update both current and desired so the UI reflects reality and isChanged() stays false.
-				this->_ambientSoundControl.current = this->_ambientSoundControl.desired = on;
-				this->_asmLevel.current = this->_asmLevel.desired = ambient ? level : 0;
-				this->_focusOnVoice.current = this->_focusOnVoice.desired = voice;
-			}
-		}
+		auto resp = this->_conn.sendCommandAndReadResponse({ (char)V2Command::NCASM_GET, (char)inquired }, V2Command::NCASM_RET, inquired);
+		this->_applyAmbientFrame(resp, false);
 	}
 	else
 	{
-		// v1: 67 02 <effect> <setting type> <setting value> <asm type> <voice> <level>.
 		auto resp = this->_conn.sendCommandAndReadResponse(
 			{ (char)V1Command::AMBIENT_GET, 0x02 }, V1Command::AMBIENT_RET, 0x02);
-		if (resp.size() == 8)
-		{
-			bool enabled = resp[2] != 0;
-			auto settingType = (unsigned char)resp[3];
-			auto settingValue = (unsigned char)resp[4];
-			int level = (unsigned char)resp[7];
-			bool ambient = enabled && settingValue == 0x00 && level > 0;
-			bool voice = resp[6] != 0;
-
-			std::lock_guard guard(this->_propertyMtx);
-			if (settingType <= static_cast<unsigned char>(NC_ASM_SETTING_TYPE::DUAL_SINGLE_OFF))
-				this->_ncAsmSettingType = static_cast<NC_ASM_SETTING_TYPE>(settingType);
-			if ((unsigned char)resp[5] <= static_cast<unsigned char>(ASM_SETTING_TYPE::LEVEL_ADJUSTMENT))
-				this->_asmSettingType = static_cast<ASM_SETTING_TYPE>((unsigned char)resp[5]);
-			this->_ambientSoundControl.current = this->_ambientSoundControl.desired = enabled;
-			this->_asmLevel.current = this->_asmLevel.desired = ambient ? level : 0;
-			this->_focusOnVoice.current = this->_focusOnVoice.desired = ambient && voice;
-		}
+		this->_applyAmbientFrame(resp, false);
 	}
+}
+
+void Headphones::handleNotification(const Buffer& payload)
+{
+	if (payload.size() < 2) return;
+	const auto id = (unsigned char)payload[0];
+	const auto sub = (unsigned char)payload[1];
+	if (this->_conn.getProtocolVersion() == SonyProtocolVersion::V2)
+	{
+		unsigned char inquired = this->_isWh1000Xm6() ? V2Command::NCASM_TYPE_XM6 : V2Command::NCASM_TYPE;
+		if (id == V2Command::NCASM_NTFY && sub == inquired)
+			this->_applyAmbientFrame(payload, true);
+	}
+	else if (id == V1Command::AMBIENT_NTFY && sub == 0x02)
+	{
+		this->_applyAmbientFrame(payload, true);
+	}
+}
+
+void Headphones::_applyAmbientFrame(const Buffer& resp, bool isNotification)
+{
+	std::lock_guard guard(this->_propertyMtx);
+
+	// A change the user just made may not be on the wire yet - the UI writes the desired values and only
+	// then queues the send - and this frame was produced before it. Adopting it would both revert the user's
+	// choice and clear the pending change (isChanged() goes false), so the command would never be sent at
+	// all. Leave everything alone until setChanges() has flushed it.
+	if (!(this->_ambientSoundControl.isFulfilled() && this->_ambientMode.isFulfilled()
+		&& this->_asmLevel.isFulfilled() && this->_focusOnVoice.isFulfilled()))
+		return;
+	// Right after a write, inquiry replies can still describe the old mode; wait for the notification.
+	if (!isNotification && std::chrono::steady_clock::now() < this->_ambientSettleUntil)
+		return;
+
+	if (this->_conn.getProtocolVersion() == SonyProtocolVersion::V2)
+	{
+		// 67|69 <type> 01 <effect> <settingType 0=NC/1=Ambient> <voice> <level>
+		// Byte [2] is always 01 in a real frame; anything else (like the XM6's zeroed 0x17 answer) is not state.
+		if (resp.size() < 7 || resp[2] != 0x01) return;
+		bool on = resp[3] != 0;
+		bool ambient = resp[4] != 0;
+		bool voice = resp[5] != 0;
+		int level = (unsigned char)resp[6];
+		// Update both current and desired so the UI reflects reality and isChanged() stays false.
+		// The level byte is the stored ambient level in every mode (e.g. 05 while in NC on the ULT WEAR), and
+		// 0 is a real Ambient level - so the mode comes from the setting-type byte, never from the level.
+		this->_ambientSoundControl.current = this->_ambientSoundControl.desired = on;
+		this->_ambientMode.current = this->_ambientMode.desired = ambient;
+		this->_asmLevel.current = this->_asmLevel.desired = level;
+		this->_focusOnVoice.current = this->_focusOnVoice.desired = voice;
+	}
+	else
+	{
+		// v1: 67|69 02 <effect> <setting type> <setting value> <asm type> <voice> <level>.
+		if (resp.size() != 8) return;
+		bool enabled = resp[2] != 0;
+		auto settingType = (unsigned char)resp[3];
+		auto settingValue = (unsigned char)resp[4];
+		int level = (unsigned char)resp[7];
+		bool ambient = enabled && settingValue == 0x00 && level > 0;
+		bool voice = resp[6] != 0;
+
+		if (settingType <= static_cast<unsigned char>(NC_ASM_SETTING_TYPE::DUAL_SINGLE_OFF))
+			this->_ncAsmSettingType = static_cast<NC_ASM_SETTING_TYPE>(settingType);
+		if ((unsigned char)resp[5] <= static_cast<unsigned char>(ASM_SETTING_TYPE::LEVEL_ADJUSTMENT))
+			this->_asmSettingType = static_cast<ASM_SETTING_TYPE>((unsigned char)resp[5]);
+		this->_ambientSoundControl.current = this->_ambientSoundControl.desired = enabled;
+		this->_ambientMode.current = this->_ambientMode.desired = ambient;
+		// v1 only reports a meaningful level in Ambient Sound; otherwise keep the last one we knew.
+		if (ambient) this->_asmLevel.current = this->_asmLevel.desired = level;
+		this->_focusOnVoice.current = this->_focusOnVoice.desired = ambient && voice;
+	}
+	this->_ambientRevision++;
+}
+
+unsigned int Headphones::getAmbientRevision()
+{
+	std::lock_guard guard(this->_propertyMtx);
+	return this->_ambientRevision;
 }
 
 // --- Optional features (auto power off, firmware, codec, speak-to-chat, adaptive volume) ---
@@ -961,6 +1029,7 @@ void Headphones::discardAmbientChanges()
 {
 	std::lock_guard guard(this->_propertyMtx);
 	this->_ambientSoundControl.desired = this->_ambientSoundControl.current;
+	this->_ambientMode.desired = this->_ambientMode.current;
 	this->_asmLevel.desired = this->_asmLevel.current;
 	this->_focusOnVoice.desired = this->_focusOnVoice.current;
 }
@@ -976,7 +1045,8 @@ void Headphones::discardPendingChanges()
 bool Headphones::isChanged()
 {
 	std::lock_guard guard(this->_propertyMtx);
-	auto ambientChanged = !(this->_ambientSoundControl.isFulfilled() && this->_asmLevel.isFulfilled() && this->_focusOnVoice.isFulfilled());
+	auto ambientChanged = !(this->_ambientSoundControl.isFulfilled() && this->_ambientMode.isFulfilled()
+		&& this->_asmLevel.isFulfilled() && this->_focusOnVoice.isFulfilled());
 	auto vptChanged = this->_conn.getProtocolVersion() == SonyProtocolVersion::V1 &&
 		!(this->_surroundPosition.isFulfilled() && this->_vptType.isFulfilled());
 	return ambientChanged || vptChanged;
@@ -986,6 +1056,7 @@ void Headphones::setChanges()
 {
 	auto protocolVersion = this->_conn.getProtocolVersion();
 	Property<bool> ambientSoundControl;
+	Property<bool> ambientMode;
 	Property<bool> focusOnVoice;
 	Property<int> asmLevelProperty;
 	NC_ASM_SETTING_TYPE ncAsmSettingType;
@@ -993,22 +1064,24 @@ void Headphones::setChanges()
 	{
 		std::lock_guard guard(this->_propertyMtx);
 		ambientSoundControl = this->_ambientSoundControl;
+		ambientMode = this->_ambientMode;
 		focusOnVoice = this->_focusOnVoice;
 		asmLevelProperty = this->_asmLevel;
 		ncAsmSettingType = this->_ncAsmSettingType;
 		asmSettingType = this->_asmSettingType;
 	}
 
-	if (!(ambientSoundControl.isFulfilled() && focusOnVoice.isFulfilled() && asmLevelProperty.isFulfilled()))
+	if (!(ambientSoundControl.isFulfilled() && ambientMode.isFulfilled() && focusOnVoice.isFulfilled() && asmLevelProperty.isFulfilled()))
 	{
 		if (protocolVersion == SonyProtocolVersion::V2)
 		{
-			// v2 has no separate "disabled" level - NC vs Ambient Sound is its own field, and level is 1-based.
-			char asmLevel = static_cast<char>(asmLevelProperty.desired > 0 ? asmLevelProperty.desired : 1);
+			// v2: NC vs Ambient Sound is its own field and the level byte is the stored ambient level (0..20,
+			// 0 included) in every mode - the headset ignores it, and the voice flag, outside Ambient Sound.
+			char asmLevel = static_cast<char>(std::clamp(asmLevelProperty.desired, 0, 20));
 
 			this->_conn.sendCommand(CommandSerializer::serializeNcAndAsmSettingV2(
 				ambientSoundControl.desired ? NC_ASM_EFFECT::ON : NC_ASM_EFFECT::OFF,
-				asmLevelProperty.desired > 0 ? NC_ASM_SETTING_TYPE_V2::AMBIENT_SOUND : NC_ASM_SETTING_TYPE_V2::NOISE_CANCELLING,
+				ambientMode.desired ? NC_ASM_SETTING_TYPE_V2::AMBIENT_SOUND : NC_ASM_SETTING_TYPE_V2::NOISE_CANCELLING,
 				focusOnVoice.desired ? ASM_ID::VOICE : ASM_ID::NORMAL,
 				asmLevel
 			));
@@ -1017,8 +1090,8 @@ void Headphones::setChanges()
 		{
 			auto ncAsmEffect = ambientSoundControl.desired ? NC_ASM_EFFECT::ADJUSTMENT_COMPLETION : NC_ASM_EFFECT::OFF;
 			auto asmId = focusOnVoice.desired ? ASM_ID::VOICE : ASM_ID::NORMAL;
-			auto asmLevel = ambientSoundControl.desired ? asmLevelProperty.desired : 0;
-			auto noiseCancelling = ambientSoundControl.desired && asmLevelProperty.desired == 0;
+			auto asmLevel = ambientSoundControl.desired && ambientMode.desired ? asmLevelProperty.desired : 0;
+			auto noiseCancelling = ambientSoundControl.desired && !ambientMode.desired;
 			auto ncValue = noiseCancelling
 				? (ncAsmSettingType == NC_ASM_SETTING_TYPE::DUAL_SINGLE_OFF ? NC_DUAL_SINGLE_VALUE::DUAL : NC_DUAL_SINGLE_VALUE::SINGLE)
 				: NC_DUAL_SINGLE_VALUE::OFF;
@@ -1035,8 +1108,10 @@ void Headphones::setChanges()
 
 		std::lock_guard guard(this->_propertyMtx);
 		if (this->_ambientSoundControl.desired == ambientSoundControl.desired) this->_ambientSoundControl.fulfill();
+		if (this->_ambientMode.desired == ambientMode.desired) this->_ambientMode.fulfill();
 		if (this->_asmLevel.desired == asmLevelProperty.desired) this->_asmLevel.fulfill();
 		if (this->_focusOnVoice.desired == focusOnVoice.desired) this->_focusOnVoice.fulfill();
+		this->_ambientSettleUntil = std::chrono::steady_clock::now() + AMBIENT_SETTLE_TIME;
 	}
 
 	// VPT/Surround has no known v2 command and no hardware on v2-only devices like the CH720N - v1 only.

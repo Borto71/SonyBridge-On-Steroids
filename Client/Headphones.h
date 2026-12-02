@@ -2,6 +2,7 @@
 #include "BluetoothWrapper.h"
 #include "Constants.h"
 
+#include <chrono>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -37,8 +38,19 @@ public:
 	bool getFocusOnVoice();
 
 	bool isSetAsmLevelAvailable();
+	// Legacy single-number view of the mode: 0 = Noise Cancelling, 1..20 = Ambient Sound at that level.
+	// It can't express Ambient level 0, which v2 headsets do support (verified on a WH-ULT900N); use
+	// setAmbientMode()/setAmbientLevel() and isAmbientMode()/getAmbientLevel() for the full range.
 	void setAsmLevel(int val);
 	int getAsmLevel();
+
+	// Ambient Sound (true) vs Noise Cancelling (false). Only meaningful while getAmbientSoundControl() is on.
+	void setAmbientMode(bool ambient);
+	bool isAmbientMode();
+	// The ambient level (0..20) as the headset stores it. v2 headsets report it in every mode, so outside
+	// Ambient Sound this is the level they will return to.
+	void setAmbientLevel(int level);
+	int getAmbientLevel();
 
 	void setSurroundPosition(SOUND_POSITION_PRESET val);
 	SOUND_POSITION_PRESET getSurroundPosition();
@@ -89,6 +101,15 @@ public:
 	// Reads the device's current ambient/NC state into the *current* properties (for live polling so
 	// changes made with the headphone's own button are reflected in the app).
 	void requestAmbientState();
+
+	// Feed every frame the device sends (BluetoothWrapper::setNotificationHandler). Picks out the NC/ASM
+	// change notification, so a press of the headset's own button shows up at once instead of at the next poll.
+	// Only touches cached state - never sends - so it is safe to call from inside a BluetoothWrapper read.
+	void handleNotification(const Buffer& payload);
+
+	// Bumped every time the cached ambient/NC state is replaced by what the device reported, so the UI can
+	// tell when to re-sync without comparing every field.
+	unsigned int getAmbientRevision();
 
 	// Optional features. probeCapabilities() sends each GET on connect; a feature is "supported" only if
 	// the device answers (otherwise we must never send its SET - see the WH-1000XM4 power-off incident).
@@ -146,9 +167,18 @@ public:
 private:
 	Property<bool> _ambientSoundControl = { false, false };
 	Property<bool> _focusOnVoice = { false, false };
-	Property<int> _asmLevel = { 0, 0 };
+	Property<bool> _ambientMode = { false, false };
+	Property<int> _asmLevel = { 0, 0 };   // the ambient level itself, whatever the mode
 	NC_ASM_SETTING_TYPE _ncAsmSettingType = NC_ASM_SETTING_TYPE::DUAL_SINGLE_OFF;
 	ASM_SETTING_TYPE _asmSettingType = ASM_SETTING_TYPE::LEVEL_ADJUSTMENT;
+	unsigned int _ambientRevision = 0;
+	// After an NC/ASM write the headset keeps answering inquiries with the old mode for up to ~2s while it
+	// switches (seen on a WH-ULT900N). Inquiry replies inside this window are ignored so the UI doesn't flick
+	// back; the change notification it sends once the switch completes is always trusted.
+	std::chrono::steady_clock::time_point _ambientSettleUntil{};
+	static constexpr auto AMBIENT_SETTLE_TIME = std::chrono::milliseconds(2500);
+	// Applies a 67 (reply) or 69 (notification) NC/ASM frame. Must be called without _propertyMtx held.
+	void _applyAmbientFrame(const Buffer& frame, bool isNotification);
 	// The surround state is never read from the device, so it starts as "unknown" with nothing pending.
 	// Starting desired at OFF made isChanged() true on every v1 connect and sent an unsolicited VPT write.
 	Property<SOUND_POSITION_PRESET> _surroundPosition = { SOUND_POSITION_PRESET::OUT_OF_RANGE, SOUND_POSITION_PRESET::OUT_OF_RANGE };

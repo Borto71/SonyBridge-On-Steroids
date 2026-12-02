@@ -10,6 +10,7 @@
 #include <ctype.h>
 #include <stdlib.h>
 
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <cerrno>
@@ -164,6 +165,17 @@ void LinuxBluetoothConnector::disconnect() noexcept
   }
   this->_connected = false;
   printf("closed\n");
+}
+
+bool LinuxBluetoothConnector::waitForData(int timeoutMs) noexcept
+{
+  if (this->_socket == -1)
+  {
+    return false;
+  }
+  struct pollfd pfd = {this->_socket, POLLIN, 0};
+  // POLLHUP/POLLERR count as "ready" too: the read that follows then reports the closed link.
+  return ::poll(&pfd, 1, timeoutMs) > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
 }
 
 bool LinuxBluetoothConnector::isConnected() noexcept

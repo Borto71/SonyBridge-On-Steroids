@@ -48,6 +48,7 @@ namespace V1Command
 	inline constexpr unsigned char AMBIENT_GET  = 0x66;
 	inline constexpr unsigned char AMBIENT_RET  = 0x67;
 	inline constexpr unsigned char AMBIENT_SET  = 0x68;
+	inline constexpr unsigned char AMBIENT_NTFY = 0x69; // unsolicited, same layout as AMBIENT_RET
 	inline constexpr unsigned char DSEE_GET     = 0xe6;
 	inline constexpr unsigned char DSEE_RET     = 0xe7;
 	inline constexpr unsigned char DSEE_SET     = 0xe8;
@@ -109,6 +110,11 @@ namespace V2Command
 	inline constexpr unsigned char SUB_ADAPTIVE_VOLUME = 0x0a;
 	inline constexpr unsigned char SUB_SPEAK_TO_CHAT   = 0x0c;
 	// Noise-control inquired types: 66/67/68 <type>. The WH-1000XM6 reads back via 0x19 (0x17 returns zeros).
+	// The headset sends NCASM_NTFY (69 <type> ..., same layout as the 67 reply) whenever the mode changes,
+	// including from its own button. Seen on a WH-ULT900N: 69 17 01 01 00 01 05 after an NC change.
+	inline constexpr unsigned char NCASM_GET      = 0x66;
+	inline constexpr unsigned char NCASM_RET      = 0x67;
+	inline constexpr unsigned char NCASM_NTFY     = 0x69;
 	inline constexpr unsigned char NCASM_TYPE     = 0x17;
 	inline constexpr unsigned char NCASM_TYPE_XM6 = 0x19;
 	// Ten-band equalizer inquired type (WH-1000XM6): 56/57/58 04, 10 raw bands 0..12, no clear bass.

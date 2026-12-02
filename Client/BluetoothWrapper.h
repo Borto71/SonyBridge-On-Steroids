@@ -7,6 +7,7 @@
 #include <vector>
 #include <string>
 #include <mutex>
+#include <functional>
 
 
 //Thread-safety: This class is thread-safe.
@@ -41,6 +42,17 @@ public:
 	//Only valid after a successful connect().
 	SonyProtocolVersion getProtocolVersion() noexcept;
 
+	// Called with the payload of every DATA_MDR / DATA_MDR_NO2 frame the device sends - replies and unsolicited
+	// notifications alike - from whichever thread is reading. It runs with the connector locked, so it must
+	// not call back into this wrapper. Set it before connecting.
+	using NotificationHandler = std::function<void(const Buffer& payload, DATA_TYPE dataType)>;
+	void setNotificationHandler(NotificationHandler handler);
+
+	// Reads whatever frames the device has sent unprompted, waiting at most timeoutMs for the first one, and
+	// hands each to the notification handler. Never waits for the connector: if a command is in flight it
+	// returns 0 at once, since that command's own reads dispatch the notifications. Returns frames read.
+	int pumpNotifications(int timeoutMs);
+
 private:
 	void _waitForAck();
 	//Reads and parses exactly one framed message from the connector (replaying buffered leftover bytes first).
@@ -52,4 +64,5 @@ private:
 	//Bytes read past the current message's END_MARKER in a single recv() call - a recv() can return more
 	//than one framed message back-to-back, so these are replayed on the next _waitForAck() instead of dropped.
 	Buffer _leftoverBytes;
+	NotificationHandler _notificationHandler;
 };

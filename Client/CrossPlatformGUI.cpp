@@ -71,6 +71,13 @@ bool CrossPlatformGUI::performGUIPass()
 		// the headset may have been changed in the meantime, and the replay would override it.
 		if (this->_synced)
 			this->_headphones.discardPendingChanges();
+		// A pump that was running when the link dropped ends in a read error about the old connection;
+		// collect it here so it is never mistaken for a failure of the next one.
+		if (this->_notifyFuture.valid() && this->_notifyFuture.ready())
+		{
+			try { this->_notifyFuture.get(); } catch (const std::exception&) {}
+		}
+		this->_asmLevelEditPending = false;
 		this->_synced = false;
 		this->_probed = false;
 		this->_initialized = false;
@@ -238,8 +245,38 @@ void CrossPlatformGUI::_pumpConnectionState()
 	if (this->_pollFuture.valid() && this->_pollFuture.ready())
 	{
 		try { this->_pollFuture.get(); } catch (const std::exception&) {}
-		if (!this->_sendCommandFuture.valid() && !this->_headphones.isChanged())
-			this->_syncAsmUIFromHeadphones();
+	}
+
+	// Real-time sync: read unsolicited frames (the headset's own NC/Ambient button, or the confirmation of
+	// our own write) as they arrive, instead of waiting up to two seconds for the next poll.
+	if (this->_notifyFuture.valid() && this->_notifyFuture.ready())
+	{
+		try { this->_notifyFuture.get(); }
+		catch (const RecoverableException& exc)
+		{
+			// A closed link (headset switched off / out of range) - anything else, like a timeout on a
+			// half-received frame, is left for the next read to resync from.
+			if (exc.shouldDisconnect)
+			{
+				this->_bt.disconnect();
+				this->_mq.addMessage(std::string("Disconnected due to: ") + exc.what());
+				return;
+			}
+		}
+		catch (const std::exception&) {}
+	}
+	if (!this->_notifyFuture.valid() && ++this->_notifyCounter >= NOTIFY_POLL_FRAMES)
+	{
+		this->_notifyCounter = 0;
+		this->_notifyFuture.setFromAsync([this]() { return this->_bt.pumpNotifications(0); });
+	}
+
+	// Mirror any new device-reported state into the UI - unless the user has a change of their own that
+	// hasn't landed yet, which must not be overwritten.
+	if (this->_headphones.getAmbientRevision() != this->_seenAmbientRevision
+		&& !this->_sendCommandFuture.valid() && !this->_headphones.isChanged() && !this->_asmLevelEditPending)
+	{
+		this->_syncAsmUIFromHeadphones();
 	}
 	if (!this->_pollFuture.valid() && ++this->_pollCounter >= DYNAMIC_POLL_FRAMES)
 	{
@@ -269,20 +306,23 @@ void CrossPlatformGUI::_pumpConnectionState()
 
 void CrossPlatformGUI::_syncAsmUIFromHeadphones()
 {
+	// Read the revision first: if the state changes again while we copy it, the next frame syncs again.
+	this->_seenAmbientRevision = this->_headphones.getAmbientRevision();
 	this->_uiAsmOn = this->_headphones.getAmbientSoundControl();
-	int lvl = this->_headphones.getAsmLevel();
-	this->_uiAsmMode = !this->_uiAsmOn ? 0 : (lvl > 0 ? 2 : 1);
-	if (lvl > 0) this->_uiAsmLevel = lvl;
+	const bool ambient = this->_headphones.isAmbientMode();
+	this->_uiAsmMode = !this->_uiAsmOn ? 0 : (ambient ? 2 : 1);
+	// v2 reports the stored ambient level in every mode, so the slider always shows the level Ambient Sound
+	// will resume at. v1 only reports it in Ambient Sound; otherwise the slider keeps its last value.
+	if (this->_isV2() || ambient)
+		this->_uiAsmLevel = this->_headphones.getAmbientLevel();
 	this->_uiFocusOnVoice = this->_headphones.getFocusOnVoice();
 }
 
 void CrossPlatformGUI::_syncUIFromHeadphones()
 {
-	this->_uiAsmOn = this->_headphones.getAmbientSoundControl();
-	int lvl = this->_headphones.getAsmLevel();
-	this->_uiAsmMode = !this->_uiAsmOn ? 0 : (lvl > 0 ? 2 : 1);
-	this->_uiAsmLevel = lvl > 0 ? lvl : 10;
-	this->_uiFocusOnVoice = this->_headphones.getFocusOnVoice();
+	this->_uiAsmLevel = -1;
+	this->_syncAsmUIFromHeadphones();
+	if (this->_uiAsmLevel < 0) this->_uiAsmLevel = 10;   // v1 outside Ambient Sound: nothing reported yet
 
 	this->_uiEqPreset = (int)(unsigned char)this->_headphones.getEqualizerPreset();
 	for (int i = 0; i < 5; ++i)
@@ -424,7 +464,7 @@ void CrossPlatformGUI::_drawStatusHeader()
 void CrossPlatformGUI::_drawASMControls()
 {
 	if (!this->_beginCard("##asm")) { this->_endCard(); return; }
-	this->_cardTitle("Ambient Sound");
+	this->_cardTitle("Noise Control");
 
 	// Desired state is only written when the user actually changes something. This used to re-map the UI
 	// onto the desired state on every frame, which fought the device: e.g. the ULT WEAR reports Focus on
@@ -432,16 +472,21 @@ void CrossPlatformGUI::_drawASMControls()
 	// command after every 2s poll - each one re-engaging ANC, which is the audible "volume" dip on open.
 	bool userChanged = false;
 
-	const char* modes[] = { "Off", "Noise Cancelling", "Ambient" };
-	const float widths[] = { 110.f, 150.f, 120.f };
+	// The three states are mutually exclusive on the headset (one NC/ASM field), so Noise Cancelling on,
+	// Ambient Sound on and both off are one choice. Noise Cancelling has no strength setting here.
+	const char* modes[] = { "Off", "Noise Cancelling", "Ambient Sound" };
+	const float spacing = ImGui::GetStyle().ItemSpacing.x;
+	const float cellW = (ImGui::GetContentRegionAvail().x - spacing * 2.f) / 3.f;
 	for (int i = 0; i < 3; ++i)
 	{
 		if (i) ImGui::SameLine();
 		bool sel = this->_uiAsmMode == i;
 		if (sel) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyle().Colors[ImGuiCol_ButtonActive]);
-		if (ImGui::Button(modes[i], ImVec2(widths[i], 0)) && this->_uiAsmMode != i)
+		if (ImGui::Button(modes[i], ImVec2(cellW, 0)) && this->_uiAsmMode != i)
 		{
 			this->_uiAsmMode = i;
+			// The mode change carries the slider's current value, so nothing is left to debounce.
+			this->_asmLevelEditPending = false;
 			userChanged = true;
 		}
 		if (sel) ImGui::PopStyleColor();
@@ -449,19 +494,37 @@ void CrossPlatformGUI::_drawASMControls()
 
 	if (this->_uiAsmMode == 2)
 	{
-		int maxLevel = this->_isV2() ? 20 : 19;
+		const int minLevel = this->_minAsmLevel();
+		const int maxLevel = this->_isV2() ? 20 : 19;
 		// Display-only clamp; never a reason to write to the device by itself.
-		if (this->_uiAsmLevel < 1) this->_uiAsmLevel = 1;
+		if (this->_uiAsmLevel < minLevel) this->_uiAsmLevel = minLevel;
 		if (this->_uiAsmLevel > maxLevel) this->_uiAsmLevel = maxLevel;
 		ImGui::Spacing();
+		ImGui::TextUnformatted("Ambient Sound level");
 		ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-		if (ImGui::SliderInt("##asmlevel", &this->_uiAsmLevel, 1, maxLevel, "Level %d"))
-			userChanged = true;
-		if (this->_headphones.isFocusOnVoiceAvailable())
+		if (ImGui::SliderInt("##asmlevel", &this->_uiAsmLevel, minLevel, maxLevel, "%d"))
 		{
-			if (ImGui::Checkbox("Focus on Voice", &this->_uiFocusOnVoice))
-				userChanged = true;
+			this->_asmLevelEditPending = true;
+			this->_asmLevelEditTime = ImGui::GetTime();
 		}
+		const bool released = ImGui::IsItemDeactivatedAfterEdit();
+		if (this->_asmLevelEditPending
+			&& (released || ImGui::GetTime() - this->_asmLevelEditTime >= ASM_LEVEL_DEBOUNCE_SECONDS))
+		{
+			this->_asmLevelEditPending = false;
+			userChanged = true;
+		}
+
+		// v1 headsets only take Focus on Voice above a minimum level; v2 headsets take it at any level.
+		const bool voiceAvailable = this->_isV2() || this->_uiAsmLevel > MINIMUM_VOICE_FOCUS_STEP;
+		ImGui::BeginDisabled(!voiceAvailable);
+		if (ImGui::Checkbox("Focus on Voice", &this->_uiFocusOnVoice))
+		{
+			// Commit any pending slider value together with the checkbox in one write.
+			this->_asmLevelEditPending = false;
+			userChanged = true;
+		}
+		ImGui::EndDisabled();
 	}
 
 	if (userChanged)
@@ -480,14 +543,22 @@ void CrossPlatformGUI::_applyAsmModeFromUI()
 		break;
 	case 1:
 		this->_headphones.setAmbientSoundControl(true);
-		this->_headphones.setAsmLevel(0);
-		this->_headphones.setFocusOnVoice(false);
+		this->_headphones.setAmbientMode(false);
+		// v2 keeps the Ambient Sound level and voice setting while in NC (it ignores both bytes of an NC
+		// write), so leave them as they are and Ambient Sound resumes with the user's settings. v1 reads
+		// voice back as off in NC, so it has to be written that way or the write never counts as done.
+		if (!this->_isV2())
+			this->_headphones.setFocusOnVoice(false);
 		break;
 	case 2:
+	{
+		const bool voiceAvailable = this->_isV2() || this->_uiAsmLevel > MINIMUM_VOICE_FOCUS_STEP;
 		this->_headphones.setAmbientSoundControl(true);
-		this->_headphones.setAsmLevel(this->_uiAsmLevel < 1 ? 1 : this->_uiAsmLevel);
-		this->_headphones.setFocusOnVoice(this->_uiFocusOnVoice);
+		this->_headphones.setAmbientMode(true);
+		this->_headphones.setAmbientLevel(std::max(this->_uiAsmLevel, this->_minAsmLevel()));
+		this->_headphones.setFocusOnVoice(voiceAvailable && this->_uiFocusOnVoice);
 		break;
+	}
 	}
 }
 
@@ -756,6 +827,10 @@ void CrossPlatformGUI::_applyTheme()
 
 CrossPlatformGUI::CrossPlatformGUI(BluetoothWrapper bt) : _bt(std::move(bt)), _headphones(_bt)
 {
+	// Every frame the headset sends goes past Headphones, so NC/Ambient changes made on the headset itself
+	// show up in the app as they happen.
+	this->_bt.setNotificationHandler([this](const Buffer& payload, DATA_TYPE) { this->_headphones.handleNotification(payload); });
+
 	this->_applyTheme();
 
 	ImGuiIO& io = ImGui::GetIO();

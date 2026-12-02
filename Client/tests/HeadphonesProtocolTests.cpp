@@ -131,6 +131,10 @@ public:
 	bool isConnected() noexcept override { return connected; }
 	std::vector<BluetoothDevice> getConnectedDevices() override { return {}; }
 	SonyProtocolVersion getProtocolVersion() noexcept override { return SonyProtocolVersion::V2; }
+	bool waitForData(int) noexcept override { return !incoming.empty(); }
+
+	// Queues a frame the device sends on its own (e.g. after its NC/Ambient button is pressed).
+	void notify(const Buffer& payload) { queue(payload, DATA_TYPE::DATA_MDR, 0); }
 
 	std::vector<Buffer> sentPayloads;
 	std::function<Buffer(const Buffer&)> reply;
@@ -360,6 +364,86 @@ int main()
 	zeros.setChanges();
 	zeros.requestAmbientState();
 	require(zeros.getAmbientSoundControl() && zeros.getAsmLevel() == 7, "a zeroed 67 17 reply overwrote the state");
+
+	// --- P1 noise control: real-time sync from the headset's own NC/ASM notifications (69 17), the stored
+	// ambient level, and the post-write settle window. Frames as captured from a WH-ULT900N (fw 2.1.0). ---
+	{
+		auto fakeUlt = std::make_unique<FakeV2Connector>();
+		auto* ult = fakeUlt.get();
+		Buffer deviceState = bytes({ 0x67, 0x17, 0x01, 0x01, 0x00, 0x01, 0x05 });   // NC, voice flag 1, stored level 5
+		ult->reply = [&](const Buffer& request) -> Buffer {
+			if (request == bytes({ 0x66, 0x17 })) return deviceState;
+			return {};
+		};
+		BluetoothWrapper bt(std::move(fakeUlt));
+		Headphones ultWear(bt);
+		bt.setNotificationHandler([&](const Buffer& payload, DATA_TYPE) { ultWear.handleNotification(payload); });
+		ultWear.setDeviceName("ULT WEAR");
+
+		ultWear.requestAmbientState();
+		require(ultWear.getAmbientSoundControl() && ultWear.getAsmLevel() == 0, "ULT WEAR NC reply was not parsed as NC");
+		require(ultWear.getAmbientLevel() == 5 && !ultWear.isAmbientMode(), "the stored ambient level reported in NC mode was dropped");
+		require(!ultWear.isChanged(), "reading the state must not leave a pending write");
+
+		// Physical button -> Ambient level 12: picked up by the notification pump without any inquiry.
+		auto revision = ultWear.getAmbientRevision();
+		auto sentBefore = ult->sentPayloads.size();
+		ult->notify(bytes({ 0x69, 0x17, 0x01, 0x01, 0x01, 0x00, 0x0c }));
+		require(bt.pumpNotifications(0) == 1, "the pump did not read the queued notification");
+		require(ultWear.getAsmLevel() == 12 && !ultWear.getFocusOnVoice(), "69 17 notification was not applied");
+		require(ultWear.getAmbientRevision() != revision, "a notification must bump the ambient revision");
+		require(ult->sentPayloads.size() == sentBefore, "reading a notification must not send any command");
+		require(!ultWear.isChanged(), "an adopted notification must not leave a pending write");
+		require(bt.pumpNotifications(0) == 0, "the pump must return at once when nothing is waiting");
+
+		// Unrelated notifications (track metadata, other inquired types) are ignored.
+		revision = ultWear.getAmbientRevision();
+		ult->notify(bytes({ 0xa9, 0x01, 0x02, 0x03, 'a', 'b', 'c' }));
+		ult->notify(bytes({ 0x69, 0x15, 0x01, 0x00, 0x00, 0x00, 0x00 }));
+		bt.pumpNotifications(0);
+		require(ultWear.getAmbientRevision() == revision && ultWear.getAsmLevel() == 12, "an unrelated notification changed the state");
+
+		// A user change that hasn't been sent yet must survive a notification produced before it.
+		ultWear.setAmbientSoundControl(false);
+		ult->notify(bytes({ 0x69, 0x17, 0x01, 0x01, 0x01, 0x00, 0x0c }));
+		bt.pumpNotifications(0);
+		require(ultWear.isChanged() && ultWear.getAmbientSoundControl(), "a notification overwrote a pending user change");
+
+		// After the write lands, the headset keeps answering 66 17 with the old mode for a moment: ignore that,
+		// but trust the notification it sends once the switch is done.
+		ultWear.setChanges();
+		require(ult->sentPayloads.back() == bytes({ 0x68, 0x17, 0x01, 0x00, 0x01, 0x00, 0x0c }), "Off write has the wrong layout");
+		deviceState = bytes({ 0x67, 0x17, 0x01, 0x01, 0x01, 0x00, 0x0c });
+		ultWear.requestAmbientState();
+		require(!ultWear.getAmbientSoundControl(), "a stale inquiry reply right after a write reverted the UI");
+		ult->notify(bytes({ 0x69, 0x17, 0x01, 0x00, 0x01, 0x00, 0x0c }));
+		bt.pumpNotifications(0);
+		require(!ultWear.getAmbientSoundControl() && ultWear.getAmbientLevel() == 12, "the post-write notification was not applied");
+
+		// Ambient Sound level 0 is a real setting on v2 (accepted and reported back by the ULT WEAR), not NC.
+		ult->notify(bytes({ 0x69, 0x17, 0x01, 0x01, 0x01, 0x00, 0x00 }));
+		bt.pumpNotifications(0);
+		require(ultWear.isAmbientMode() && ultWear.getAmbientLevel() == 0, "Ambient Sound level 0 was read as Noise Cancelling");
+		ultWear.setAmbientLevel(1);
+		ultWear.setFocusOnVoice(true);
+		ultWear.setChanges();
+		require(ult->sentPayloads.back() == bytes({ 0x68, 0x17, 0x01, 0x01, 0x01, 0x01, 0x01 }), "Ambient level 1 + voice write has the wrong layout");
+		ultWear.setAmbientLevel(0);
+		ultWear.setChanges();
+		require(ult->sentPayloads.back() == bytes({ 0x68, 0x17, 0x01, 0x01, 0x01, 0x01, 0x00 }), "Ambient level 0 must be sent as level 0");
+		// Switching to NC keeps the stored level and voice flag (the headset keeps them too).
+		ultWear.setAmbientLevel(7);
+		ultWear.setChanges();
+		ultWear.setAmbientMode(false);
+		ultWear.setChanges();
+		require(ult->sentPayloads.back() == bytes({ 0x68, 0x17, 0x01, 0x01, 0x00, 0x01, 0x07 }), "NC write must carry the stored level and voice flag");
+		require(ultWear.getAsmLevel() == 0 && ultWear.getAmbientLevel() == 7, "legacy getAsmLevel() must still read 0 in NC");
+
+		// Notifications that arrive during another command's reads are dispatched too.
+		ult->notify(bytes({ 0x69, 0x17, 0x01, 0x01, 0x00, 0x01, 0x05 }));
+		ultWear.requestAmbientState();   // ignored (settle window), but the queued 69 frame is read on the way
+		require(ultWear.getAmbientSoundControl() && ultWear.getAsmLevel() == 0, "a notification read mid-transaction was lost");
+	}
 
 	// Malformed inbound frames on the untrusted parser path must throw the recoverable type.
 	// 61 (0x3D) is the escape sentry; a lone one at buffer end and one followed by a

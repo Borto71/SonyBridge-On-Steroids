@@ -54,4 +54,10 @@ public:
 
 	//Only valid after a successful connect(). Reflects which service UUID (SONY_UUID vs SONY_UUID_V2) was used.
 	virtual SonyProtocolVersion getProtocolVersion() noexcept = 0;
+
+	//True if recv() would return without blocking (data waiting, or the link was closed), waiting at most
+	//timeoutMs for it. Lets the app read unsolicited notifications (e.g. the headset's own NC/Ambient button)
+	//as they arrive instead of only during the next inquiry. Connectors that can't tell return false, and
+	//notifications then still get read - just at the next inquiry.
+	virtual bool waitForData(int timeoutMs) noexcept { (void)timeoutMs; return false; }
 };

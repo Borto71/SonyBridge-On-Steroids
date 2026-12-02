@@ -29,6 +29,13 @@ constexpr auto DYNAMIC_POLL_FRAMES = FPS * 2;
 // Battery moves slowly and each read costs a round trip, so it rides along with the ambient poll on a
 // much slower schedule instead of getting a request of its own.
 constexpr auto BATTERY_POLL_FRAMES = FPS * 30;
+// Unsolicited notifications (e.g. the headset's own NC/Ambient button) are picked up this often (~100ms).
+// Each check is a non-blocking look at the socket that skips itself while a command is in flight.
+constexpr auto NOTIFY_POLL_FRAMES = FPS / 10;
+// The ambient slider commits a value once the user releases it, or once it has stayed still this long.
+// Each NC/ASM write makes the headset re-apply the mode, so sending every intermediate value of a drag
+// floods the link and is audible.
+constexpr auto ASM_LEVEL_DEBOUNCE_SECONDS = 0.3;
 
 class CrossPlatformGUI
 {
@@ -71,6 +78,8 @@ private:
 	std::string _resourceBase();
 
 	bool _isV2() { return _bt.getProtocolVersion() == SonyProtocolVersion::V2; }
+	// v2 headsets take Ambient Sound level 0 (verified on a WH-ULT900N); on v1, level 0 means Noise Cancelling.
+	int _minAsmLevel() { return _isV2() ? 0 : 1; }
 
 	BluetoothDevice _connectedDevice;
 	BluetoothWrapper _bt;
@@ -80,6 +89,7 @@ private:
 	SingleInstanceFuture<void> _refreshFuture;
 	SingleInstanceFuture<void> _probeFuture;
 	SingleInstanceFuture<void> _pollFuture;
+	SingleInstanceFuture<int> _notifyFuture;
 	SingleInstanceFuture<void> _connectFuture;
 	TimedMessageQueue _mq;
 	Headphones _headphones;
@@ -89,6 +99,12 @@ private:
 	bool _probed = false;
 	int _pollCounter = 0;
 	int _batteryPollCounter = 0;
+	int _notifyCounter = 0;
+	// Last Headphones::getAmbientRevision() the ambient UI was synced from.
+	unsigned int _seenAmbientRevision = 0;
+	// A slider value the user picked that hasn't been committed to the headset yet (see the debounce above).
+	bool _asmLevelEditPending = false;
+	double _asmLevelEditTime = 0.0;
 
 	// UI state, synced from the device once after connect; user edits are pushed back to the headphones.
 	bool _uiAsmOn = false;
