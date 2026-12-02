@@ -86,7 +86,18 @@ public:
 	void setEqualizerPreset(EQ_PRESET preset);
 	// Custom (manual) EQ. Selects the MANUAL preset. Standard layout: 5 bands + clear bass, each in [-10, 10].
 	// Ten-band layout (WH-1000XM6): 10 raw device steps in [0, 12], no clear bass (ignored).
-	void setEqualizerCustom(int clearBass, const std::vector<int>& bands);
+	// ultMode (0..2) also sets ULT in the same write on headsets that have it; -1 keeps the current one.
+	void setEqualizerCustom(int clearBass, const std::vector<int>& bands, int ultMode = -1);
+
+	// ULT bass mode (WH-ULT900N): 0 = off, 1 = ULT 1, 2 = ULT 2. hasUltMode() turns true only once the
+	// headset's equalizer reply carries the ULT field, so the control is never shown on headsets without it.
+	bool hasUltMode();
+	int getUltMode();
+	void setUltMode(int mode);
+
+	// Bumped every time the cached equalizer/ULT state changes (a read, a notification or a write), so the UI
+	// knows when to re-sync - e.g. after the headset's own ULT button.
+	unsigned int getEqualizerRevision();
 	int getClearBass();
 	int getEqualizerBand(int index);
 	int getEqualizerBandCount();
@@ -205,6 +216,12 @@ private:
 	bool _requestSingleBattery(unsigned char subType, int& levelOut, bool& chargingOut);
 	EQ_PRESET _eqPreset = EQ_PRESET::OFF;
 	bool _hasEqualizer = false;
+	bool _hasUltMode = false;
+	int _ultMode = 0;
+	unsigned int _eqRevision = 0;
+	// Parses the ULT-layout equalizer frame (57|59 <type> <preset> <ult> <count> <bands>). Returns false, and
+	// changes nothing, for any other layout. Must be called without _propertyMtx held.
+	bool _applyEqUltFrame(const Buffer& frame);
 	std::vector<int> _eqBands = { 0, 0, 0, 0, 0 };
 	int _eqClearBass = 0;
 	bool _dsee = false;

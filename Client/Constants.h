@@ -117,6 +117,14 @@ namespace V2Command
 	inline constexpr unsigned char NCASM_NTFY     = 0x69;
 	inline constexpr unsigned char NCASM_TYPE     = 0x17;
 	inline constexpr unsigned char NCASM_TYPE_XM6 = 0x19;
+	// Equalizer + ULT bass mode (WH-ULT900N, fw 2.1.0, mapped on hardware):
+	//   RET/NTFY 57|59 <00|03> <preset> <ult 0=off 1=ULT1 2=ULT2> 06 <clear bass+10> <b1..b5 +10>
+	//   SET preset or ULT:   58 03 <preset> <ult> 00         (band count 0: the headset loads the preset's curve)
+	//   SET manual bands:    58 03 a0 <ult> 06 <cb+10> <b1..b5 +10>
+	// The headset ignores every 58 00 frame (the layout other v2 models use), and ACKs it anyway. The ULT button
+	// on the headset cycles ULT1 -> ULT2 -> off and sends the 59 03 notification each time.
+	inline constexpr unsigned char EQ_NTFY        = 0x59;
+	inline constexpr unsigned char EQ_ULT         = 0x03;
 	// Ten-band equalizer inquired type (WH-1000XM6): 56/57/58 04, 10 raw bands 0..12, no clear bass.
 	inline constexpr unsigned char EQ_TEN_BAND    = 0x04;
 	// INIT_REPLY layout: 01 <type> <protocol version, 4 bytes BE> <table1: 00=yes> <table2: 00=yes>

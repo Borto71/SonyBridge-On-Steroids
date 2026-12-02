@@ -180,6 +180,15 @@ void expectRecoverable(Fn&& fn, const char* message)
 }
 }
 
+template <typename Fn>
+void expectLogicError(Fn&& fn, const char* message)
+{
+	try { fn(); }
+	catch (const std::logic_error&) { return; }
+	catch (...) { throw std::runtime_error(message); }
+	throw std::runtime_error(message);
+}
+
 int main()
 {
 	auto fake = std::make_unique<FakeV1Connector>();
@@ -349,6 +358,27 @@ int main()
 	xm6.setEqualizerPreset(EQ_PRESET::OFF);
 	require(observedXm6->sent(bytes({ 0x58, 0x04, 0x00, 0x00 })), "XM6 preset must use inquired type 04");
 
+	// A standard v2 equalizer reply (no ULT byte) must not be mistaken for the ULT layout.
+	{
+		auto fakeStd = std::make_unique<FakeV2Connector>();
+		auto* std2 = fakeStd.get();
+		std2->reply = [](const Buffer& request) -> Buffer {
+			if (request == bytes({ 0x56, 0x00 })) return bytes({ 0x57, 0x00, 0xa0, 0x06, 0x0d, 0x08, 0x09, 0x0a, 0x0b, 0x0c });
+			return {};
+		};
+		BluetoothWrapper btStd(std::move(fakeStd));
+		Headphones standard(btStd);
+		standard.setDeviceName("WH-1000XM5");
+		standard.requestEqualizer();
+		require(standard.hasEqualizer() && !standard.hasUltMode(), "a standard EQ reply was taken for the ULT layout");
+		require(standard.getClearBass() == 3 && standard.getEqualizerBand(0) == -2 && standard.getEqualizerBand(4) == 2,
+			"standard EQ reply misread");
+		standard.setEqualizerCustom(1, { 1, 1, 1, 1, 1 });
+		require(std2->sentPayloads.back() == bytes({ 0x58, 0x00, 0xa0, 0x06, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b }),
+			"standard v2 manual EQ write changed");
+		expectLogicError([&] { standard.setUltMode(1); }, "ULT must not be sendable to a headset without it");
+	}
+
 	// Any other v2 headset that answered 66 17 with zeros must not be read as "Off" either.
 	auto fakeZeros = std::make_unique<FakeV2Connector>();
 	fakeZeros->reply = [](const Buffer& request) -> Buffer {
@@ -438,6 +468,43 @@ int main()
 		ultWear.setChanges();
 		require(ult->sentPayloads.back() == bytes({ 0x68, 0x17, 0x01, 0x01, 0x00, 0x01, 0x07 }), "NC write must carry the stored level and voice flag");
 		require(ultWear.getAsmLevel() == 0 && ultWear.getAmbientLevel() == 7, "legacy getAsmLevel() must still read 0 in NC");
+
+		// --- P2: equalizer + ULT on the WH-ULT900N. Layout mapped on the headset (fw 2.1.0): it answers 56 00 with
+		// an extra ULT byte, ignores every 58 00 write, and takes 58 03 <preset> <ult> 00 / 58 03 a0 <ult> 06 <bands>.
+		ult->reply = [&](const Buffer& request) -> Buffer {
+			if (request == bytes({ 0x66, 0x17 })) return deviceState;
+			if (request == bytes({ 0x56, 0x00 })) return bytes({ 0x57, 0x00, 0x16, 0x01, 0x06, 0x11, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a });
+			return {};
+		};
+		ultWear.requestEqualizer();
+		require(ultWear.hasEqualizer() && ultWear.hasUltMode(), "the ULT equalizer layout was not recognised");
+		require(ultWear.getEqualizerPreset() == EQ_PRESET::BASS_BOOST && ultWear.getUltMode() == 1, "preset / ULT byte misread");
+		require(ultWear.getClearBass() == 7 && ultWear.getEqualizerBand(0) == 0 && ultWear.getEqualizerBand(4) == 0,
+			"ULT layout bands are offset by one byte (clear bass must be +7, 400 Hz 0)");
+
+		auto eqRevision = ultWear.getEqualizerRevision();
+		ult->notify(bytes({ 0x59, 0x03, 0x16, 0x02, 0x06, 0x11, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a }));   // ULT button -> ULT 2
+		bt.pumpNotifications(0);
+		require(ultWear.getUltMode() == 2 && ultWear.getEqualizerRevision() != eqRevision, "ULT button notification was not applied");
+
+		ultWear.setUltMode(0);
+		require(ult->sentPayloads.back() == bytes({ 0x58, 0x03, 0x16, 0x00, 0x00 }), "ULT write must be 58 03 <preset> <ult> 00");
+		ultWear.setEqualizerPreset(EQ_PRESET::BRIGHT);
+		require(ult->sentPayloads.back() == bytes({ 0x58, 0x03, 0x10, 0x00, 0x00 }), "preset write must be 58 03 <preset> <ult> 00");
+		ult->notify(bytes({ 0x59, 0x03, 0x10, 0x00, 0x06, 0x09, 0x0a, 0x0f, 0x11, 0x11, 0x13 }));   // Bright's curve, as sent
+		bt.pumpNotifications(0);
+		require(ultWear.getClearBass() == -1 && ultWear.getEqualizerBand(1) == 5 && ultWear.getEqualizerBand(4) == 9,
+			"the preset curve from the notification was not applied");
+
+		ultWear.setEqualizerCustom(3, { -2, -1, 0, 1, 2 }, 1);
+		require(ult->sentPayloads.back() == bytes({ 0x58, 0x03, 0xa0, 0x01, 0x06, 0x0d, 0x08, 0x09, 0x0a, 0x0b, 0x0c }),
+			"manual write must be 58 03 a0 <ult> 06 <cb+10> <b1..b5+10>");
+		require(ultWear.getUltMode() == 1 && ultWear.getEqualizerPreset() == EQ_PRESET::MANUAL, "manual write state not cached");
+		ultWear.setEqualizerCustom(0, { 0, 0, 0, 0, 0 });
+		require((unsigned char)ult->sentPayloads.back()[3] == 1, "a manual write without a ULT value must keep the current ULT");
+		for (const auto& payload : ult->sentPayloads)
+			require(!(payload.size() >= 2 && (unsigned char)payload[0] == 0x58 && payload[1] == 0x00),
+				"a 58 00 equalizer write was sent to the ULT WEAR, which ignores it");
 
 		// Notifications that arrive during another command's reads are dispatched too.
 		ult->notify(bytes({ 0x69, 0x17, 0x01, 0x01, 0x00, 0x01, 0x05 }));

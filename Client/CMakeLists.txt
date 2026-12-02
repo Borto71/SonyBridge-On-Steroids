@@ -14,7 +14,8 @@ target_sources(SonyHeadphonesClient
     ByteMagic.cpp
     CommandSerializer.cpp
     TimedMessageQueue.cpp
-    CrossPlatformGUI.cpp "Headphones.cpp")
+    CrossPlatformGUI.cpp "Headphones.cpp"
+    EqPresetStore.cpp)
 
 target_include_directories (SonyHeadphonesClient
     PRIVATE ${CMAKE_SOURCE_DIR}

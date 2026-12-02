@@ -34,6 +34,14 @@ clang++ -std=c++20 -Wall -Wextra -Werror -I"$client_dir" \
 
 "$metamorphic_binary"
 
+eq_store_binary="${TMPDIR:-/tmp}/sonybridge-eq-preset-store-tests"
+clang++ -std=c++20 -Wall -Wextra -Werror -I"$client_dir" \
+    "$client_dir/tests/EqPresetStoreTests.cpp" \
+    "$client_dir/EqPresetStore.cpp" \
+    -o "$eq_store_binary"
+
+"$eq_store_binary"
+
 # Offline receive-buffer tests for the macOS connector (no Bluetooth channel is opened).
 clang++ -std=c++20 -fobjc-arc -pthread -I"$client_dir" -I"$client_dir/macos" \
     "$client_dir/tests/MacConnectorBufferTests.mm" \

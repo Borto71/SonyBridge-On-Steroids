@@ -308,6 +308,7 @@ void Headphones::requestEqualizer()
 		this->_eqClearBass = 0;
 		this->_eqBands.assign(resp.begin() + 4, resp.begin() + 4 + count);
 		for (auto& band : this->_eqBands) band = (unsigned char)band;
+		this->_eqRevision++;
 		return;
 	}
 	auto subtype = isV1 ? 0x01 : 0x00;
@@ -317,6 +318,10 @@ void Headphones::requestEqualizer()
 		isV1 ? V1Command::EQ_RET : V2Command::EQ_RET,
 		subtype
 	);
+	// The WH-ULT900N answers 56 00 with an extra ULT byte after the preset; that layout is also what marks the
+	// headset as having ULT, and switches every later EQ write to the 58 03 form it requires.
+	if (!isV1 && this->_applyEqUltFrame(resp))
+		return;
 	if (resp.size() >= 3)
 	{
 		std::lock_guard guard(this->_propertyMtx);
@@ -334,7 +339,50 @@ void Headphones::requestEqualizer()
 				this->_eqBands[i] = (unsigned char)resp[5 + i] - 10;
 			}
 		}
+		this->_eqRevision++;
 	}
+}
+
+bool Headphones::_applyEqUltFrame(const Buffer& resp)
+{
+	// 57|59 <00|03> <preset> <ult 0..2> <count=06> <clear bass+10> <b1..b5 +10>. A standard 57 00 reply has the
+	// band count (06) where this one has the ULT byte, so the ULT value range plus an exact length tells them apart.
+	if (resp.size() < 5) return false;
+	const int ult = (unsigned char)resp[3];
+	const size_t count = (unsigned char)resp[4];
+	if (ult > 2 || count != 6 || resp.size() != 5 + count) return false;
+
+	std::lock_guard guard(this->_propertyMtx);
+	this->_eqPreset = static_cast<EQ_PRESET>((unsigned char)resp[2]);
+	this->_hasEqualizer = true;
+	this->_hasUltMode = true;
+	this->_ultMode = ult;
+	this->_eqClearBass = std::clamp((unsigned char)resp[5] - 10, -10, 10);
+	this->_eqBands.assign(5, 0);
+	for (int i = 0; i < 5; i++)
+		this->_eqBands[i] = std::clamp((unsigned char)resp[6 + i] - 10, -10, 10);
+	this->_eqRevision++;
+	return true;
+}
+
+bool Headphones::hasUltMode() { std::lock_guard guard(this->_propertyMtx); return this->_hasUltMode; }
+int Headphones::getUltMode() { std::lock_guard guard(this->_propertyMtx); return this->_ultMode; }
+unsigned int Headphones::getEqualizerRevision() { std::lock_guard guard(this->_propertyMtx); return this->_eqRevision; }
+
+void Headphones::setUltMode(int mode)
+{
+	if (mode < 0 || mode > 2) throw std::invalid_argument("Invalid ULT mode");
+	unsigned char preset;
+	{
+		std::lock_guard guard(this->_propertyMtx);
+		if (!this->_hasUltMode) throw std::logic_error("ULT capability has not been confirmed");
+		preset = static_cast<unsigned char>(this->_eqPreset);
+	}
+	// 58 03 <current preset> <ult> 00: band count 0 keeps the preset (and, for Manual, the stored curve).
+	this->_conn.sendCommand({ (char)V2Command::EQ_SET, (char)V2Command::EQ_ULT, (char)preset, (char)mode, 0x00 });
+	std::lock_guard guard(this->_propertyMtx);
+	this->_ultMode = mode;
+	this->_eqRevision++;
 }
 
 bool Headphones::hasEqualizer() { std::lock_guard guard(this->_propertyMtx); return this->_hasEqualizer; }
@@ -350,6 +398,16 @@ void Headphones::setEqualizerPreset(EQ_PRESET preset)
 	auto isV1 = this->_conn.getProtocolVersion() == SonyProtocolVersion::V1;
 	auto rawPreset = (unsigned char)preset;
 	if (isV1 && preset == EQ_PRESET::MANUAL) rawPreset = V1Command::MANUAL_EQ;
+	if (this->hasUltMode())
+	{
+		// 58 03 <preset> <ult> 00. No read-back: right after the write the headset can still report the old
+		// preset, while the 59 03 notification it sends once the switch is done carries the preset's curve.
+		this->_conn.sendCommand({ (char)V2Command::EQ_SET, (char)V2Command::EQ_ULT, (char)rawPreset, (char)this->getUltMode(), 0x00 });
+		std::lock_guard guard(this->_propertyMtx);
+		this->_eqPreset = preset;
+		this->_eqRevision++;
+		return;
+	}
 	// SET preset: v1 58 01 <preset> 00; v2 58 00 <preset> 00; ten-band v2 58 04 <preset> 00.
 	this->_conn.sendCommand({
 		(char)(isV1 ? V1Command::EQ_SET : V2Command::EQ_SET),
@@ -360,6 +418,7 @@ void Headphones::setEqualizerPreset(EQ_PRESET preset)
 	{
 		std::lock_guard guard(this->_propertyMtx);
 		this->_eqPreset = preset;
+		this->_eqRevision++;
 	}
 	// The band values that go with the new preset live on the device, not here: selecting MANUAL restores
 	// the custom curve the user last stored on the headphones, and every other preset has its own fixed
@@ -375,10 +434,31 @@ void Headphones::setEqualizerPreset(EQ_PRESET preset)
 	}
 }
 
-void Headphones::setEqualizerCustom(int clearBass, const std::vector<int>& bands)
+void Headphones::setEqualizerCustom(int clearBass, const std::vector<int>& bands, int ultMode)
 {
 	if (!this->hasEqualizer()) throw std::logic_error("Equalizer capability has not been confirmed");
 	auto isV1 = this->_conn.getProtocolVersion() == SonyProtocolVersion::V1;
+	auto clampBand = [](int v) { return std::clamp(v, -10, 10); };
+	if (this->hasUltMode())
+	{
+		// 58 03 a0 <ult> 06 <cb+10> <b1..b5 +10>
+		if (ultMode < 0 || ultMode > 2) ultMode = this->getUltMode();
+		Buffer cmd = { (char)V2Command::EQ_SET, (char)V2Command::EQ_ULT, (char)static_cast<unsigned char>(EQ_PRESET::MANUAL),
+			(char)ultMode, 0x06, (char)(clampBand(clearBass) + 10) };
+		for (int i = 0; i < 5; i++)
+			cmd.push_back((char)(clampBand(i < (int)bands.size() ? bands[i] : 0) + 10));
+		this->_conn.sendCommand(cmd);
+
+		std::lock_guard guard(this->_propertyMtx);
+		this->_eqPreset = EQ_PRESET::MANUAL;
+		this->_ultMode = ultMode;
+		this->_eqClearBass = clampBand(clearBass);
+		this->_eqBands.assign(5, 0);
+		for (int i = 0; i < 5; i++)
+			this->_eqBands[i] = clampBand(i < (int)bands.size() ? bands[i] : 0);
+		this->_eqRevision++;
+		return;
+	}
 	if (!isV1 && this->_isWh1000Xm6())
 	{
 		// SET 58 04 a0 <count> <b1..bN>, raw 0..12, no clear-bass slot.
@@ -392,6 +472,7 @@ void Headphones::setEqualizerCustom(int clearBass, const std::vector<int>& bands
 		std::lock_guard guard(this->_propertyMtx);
 		this->_eqPreset = EQ_PRESET::MANUAL;
 		this->_eqBands = raw;
+		this->_eqRevision++;
 		return;
 	}
 	// v1 selects custom EQ with 0xff/subtype 01; v2 uses 0xa0/subtype 00.
@@ -416,6 +497,7 @@ void Headphones::setEqualizerCustom(int clearBass, const std::vector<int>& bands
 	{
 		this->_eqBands[i] = std::clamp(i < (int)bands.size() ? bands[i] : 0, -10, 10);
 	}
+	this->_eqRevision++;
 }
 
 int Headphones::getClearBass()
@@ -517,6 +599,9 @@ void Headphones::handleNotification(const Buffer& payload)
 		unsigned char inquired = this->_isWh1000Xm6() ? V2Command::NCASM_TYPE_XM6 : V2Command::NCASM_TYPE;
 		if (id == V2Command::NCASM_NTFY && sub == inquired)
 			this->_applyAmbientFrame(payload, true);
+		// Equalizer / ULT change (the headset's ULT button, or the confirmation of our own EQ write).
+		else if (id == V2Command::EQ_NTFY && (sub == V2Command::EQ_ULT || sub == 0x00))
+			this->_applyEqUltFrame(payload);
 	}
 	else if (id == V1Command::AMBIENT_NTFY && sub == 0x02)
 	{

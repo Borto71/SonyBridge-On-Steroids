@@ -10,6 +10,7 @@
 #include "SingleInstanceFuture.h"
 #include "CascadiaCodeFont.h"
 #include "Headphones.h"
+#include "EqPresetStore.h"
 
 #include <future>
 #include <array>
@@ -53,6 +54,7 @@ private:
 	void _drawStatusHeader();
 	void _drawASMControls();
 	void _drawEqualizer();
+	void _drawLocalPresets();
 	void _drawDsee();
 	void _drawOptionalFeatures();
 	void _drawSurroundControls();
@@ -61,12 +63,14 @@ private:
 	void _pumpConnectionState();
 	void _syncUIFromHeadphones();
 	void _syncAsmUIFromHeadphones();
+	void _syncEqUIFromHeadphones();
 	// Writes the ambient/NC mode chosen in the UI into the headphones' desired state. Only called on a
 	// user interaction, so connecting or polling can never produce a write on its own.
 	void _applyAsmModeFromUI();
 	void _sendPendingASMChanges();
 	// Fire an immediate-setter feature command (EQ/DSEE/auto-power-off/…) on the worker future if it's idle.
-	template <typename F> void _sendFeatureCommand(F&& fn);
+	// Returns false (and sends nothing) while another one is in flight, so callers only update the UI on true.
+	template <typename F> bool _sendFeatureCommand(F&& fn);
 
 	bool _beginCard(const char* id);
 	void _endCard();
@@ -114,9 +118,19 @@ private:
 	int _uiEqPreset = 0;
 	std::array<int, 5> _uiEqBands = { 0, 0, 0, 0, 0 };
 	int _uiClearBass = 0;
-	// Set when a preset write is in flight, so the band sliders take the values the device reports for
-	// that preset once it completes instead of keeping the previous preset's.
-	bool _eqBandsNeedSync = false;
+	int _uiUltMode = 0;
+	// Last Headphones::getEqualizerRevision() the equalizer UI was synced from.
+	unsigned int _seenEqRevision = 0;
+	// Band slider edits not yet sent (debounced like the ambient slider).
+	bool _eqEditPending = false;
+	double _eqEditTime = 0.0;
+	// Presets saved on this computer, plus the Import/Export path.
+	std::vector<EqPreset> _localPresets;
+	bool _localPresetsLoaded = false;
+	int _selectedLocalPreset = -1;
+	char _presetName[EqPresetStore::MAX_NAME_LENGTH + 1] = {};
+	char _presetPath[512] = {};
+	std::string _eqStatus;
 	bool _uiDsee = false;
 	int _uiAutoPowerOff = 0;
 	bool _uiSpeakToChat = false;
@@ -128,9 +142,10 @@ private:
 };
 
 template <typename F>
-void CrossPlatformGUI::_sendFeatureCommand(F&& fn)
+bool CrossPlatformGUI::_sendFeatureCommand(F&& fn)
 {
 	if (_featureCommandFuture.valid())
-		return;
+		return false;
 	_featureCommandFuture.setFromAsync(std::forward<F>(fn));
+	return true;
 }

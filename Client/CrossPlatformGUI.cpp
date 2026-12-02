@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <filesystem>
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
@@ -278,6 +279,13 @@ void CrossPlatformGUI::_pumpConnectionState()
 	{
 		this->_syncAsmUIFromHeadphones();
 	}
+
+	// Same for the equalizer / ULT (the headset's ULT button, or the curve of a preset we just selected).
+	if (this->_headphones.getEqualizerRevision() != this->_seenEqRevision
+		&& !this->_featureCommandFuture.valid() && !this->_eqEditPending)
+	{
+		this->_syncEqUIFromHeadphones();
+	}
 	if (!this->_pollFuture.valid() && ++this->_pollCounter >= DYNAMIC_POLL_FRAMES)
 	{
 		this->_pollCounter = 0;
@@ -318,16 +326,23 @@ void CrossPlatformGUI::_syncAsmUIFromHeadphones()
 	this->_uiFocusOnVoice = this->_headphones.getFocusOnVoice();
 }
 
+void CrossPlatformGUI::_syncEqUIFromHeadphones()
+{
+	this->_seenEqRevision = this->_headphones.getEqualizerRevision();
+	this->_uiEqPreset = (int)(unsigned char)this->_headphones.getEqualizerPreset();
+	for (int i = 0; i < 5; ++i)
+		this->_uiEqBands[i] = this->_headphones.getEqualizerBand(i);
+	this->_uiClearBass = this->_headphones.getClearBass();
+	this->_uiUltMode = this->_headphones.getUltMode();
+}
+
 void CrossPlatformGUI::_syncUIFromHeadphones()
 {
 	this->_uiAsmLevel = -1;
 	this->_syncAsmUIFromHeadphones();
 	if (this->_uiAsmLevel < 0) this->_uiAsmLevel = 10;   // v1 outside Ambient Sound: nothing reported yet
 
-	this->_uiEqPreset = (int)(unsigned char)this->_headphones.getEqualizerPreset();
-	for (int i = 0; i < 5; ++i)
-		this->_uiEqBands[i] = this->_headphones.getEqualizerBand(i);
-	this->_uiClearBass = this->_headphones.getClearBass();
+	this->_syncEqUIFromHeadphones();
 	this->_uiDsee = this->_headphones.getDsee();
 
 	this->_uiAutoPowerOff = this->_headphones.getAutoPowerOff();
@@ -564,6 +579,9 @@ void CrossPlatformGUI::_applyAsmModeFromUI()
 
 void CrossPlatformGUI::_drawEqualizer()
 {
+	// Only expose what the headset actually answered.
+	if (!this->_headphones.hasEqualizer())
+		return;
 	if (!this->_beginCard("##eq")) { this->_endCard(); return; }
 	this->_cardTitle("Equalizer");
 
@@ -579,44 +597,226 @@ void CrossPlatformGUI::_drawEqualizer()
 		if (i % 5) ImGui::SameLine();
 		bool sel = this->_uiEqPreset == presets[i].val;
 		if (sel) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyle().Colors[ImGuiCol_ButtonActive]);
-		if (ImGui::Button(presets[i].name, ImVec2(cellW, 0)))
+		if (ImGui::Button(presets[i].name, ImVec2(cellW, 0)) && !sel)
 		{
-			this->_uiEqPreset = presets[i].val;
 			int p = presets[i].val;
-			// setEqualizerPreset() re-reads the bands that go with the new preset (the device restores the
-			// stored custom curve for Manual), so pull them into the sliders once the command lands.
-			this->_eqBandsNeedSync = true;
-			this->_sendFeatureCommand([this, p]() { this->_headphones.setEqualizerPreset((EQ_PRESET)p); });
+			// The headset answers with the preset's curve (or, for Manual, the stored custom curve); the
+			// revision sync then moves the sliders to it.
+			if (this->_sendFeatureCommand([this, p]() { this->_headphones.setEqualizerPreset((EQ_PRESET)p); }))
+			{
+				this->_uiEqPreset = p;
+				this->_eqEditPending = false;
+			}
 		}
 		if (sel) ImGui::PopStyleColor();
 	}
 
-	if (this->_uiEqPreset == 0xA0)
+	// ULT bass - only on headsets whose equalizer reply carries the ULT field (WH-ULT900N).
+	if (this->_headphones.hasUltMode())
 	{
 		ImGui::Spacing();
-		const char* bandNames[] = { "Clear Bass", "400", "1k", "2.5k", "6.3k", "16k" };
-		int* values[] = { &this->_uiClearBass, &this->_uiEqBands[0], &this->_uiEqBands[1],
-						  &this->_uiEqBands[2], &this->_uiEqBands[3], &this->_uiEqBands[4] };
-		bool changed = false;
-		for (int i = 0; i < 6; ++i)
+		ImGui::TextUnformatted("ULT bass");
+		const char* ultNames[] = { "Off", "ULT 1", "ULT 2" };
+		const float ultW = (ImGui::GetContentRegionAvail().x - spacing * 2.f) / 3.f;
+		for (int i = 0; i < 3; ++i)
 		{
-			std::string id = "##eqband" + std::to_string(i);
-			std::string fmt = std::string(bandNames[i]) + "   %+d";
-			ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-			// Range is -10..+10 on the wire: Headphones::setEqualizerCustom() clamps to that and sends
-			// value+10, and requestEqualizer() decodes byte-10. A 0..10 slider could only ever boost.
-			if (ImGui::SliderInt(id.c_str(), values[i], -10, 10, fmt.c_str()))
-				changed = true;
-		}
-		if (changed)
-		{
-			std::vector<int> bands(this->_uiEqBands.begin(), this->_uiEqBands.end());
-			int cb = this->_uiClearBass;
-			this->_sendFeatureCommand([this, cb, bands]() { this->_headphones.setEqualizerCustom(cb, bands); });
+			if (i) ImGui::SameLine();
+			bool sel = this->_uiUltMode == i;
+			if (sel) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyle().Colors[ImGuiCol_ButtonActive]);
+			std::string id = std::string(ultNames[i]) + "##ult" + std::to_string(i);
+			if (ImGui::Button(id.c_str(), ImVec2(ultW, 0)) && !sel)
+			{
+				if (this->_sendFeatureCommand([this, i]() { this->_headphones.setUltMode(i); }))
+					this->_uiUltMode = i;
+			}
+			if (sel) ImGui::PopStyleColor();
 		}
 	}
 
+	// The bands: editable in Manual; for any other preset they show that preset's curve, read-only.
+	const bool manual = this->_uiEqPreset == 0xA0;
+	ImGui::Spacing();
+	ImGui::TextDisabled(manual ? "Manual" : "Preset curve - choose Manual to edit");
+	const char* bandNames[] = { "Clear Bass", "400", "1k", "2.5k", "6.3k", "16k" };
+	int* values[] = { &this->_uiClearBass, &this->_uiEqBands[0], &this->_uiEqBands[1],
+					  &this->_uiEqBands[2], &this->_uiEqBands[3], &this->_uiEqBands[4] };
+	bool released = false;
+	ImGui::BeginDisabled(!manual);
+	for (int i = 0; i < 6; ++i)
+	{
+		std::string id = "##eqband" + std::to_string(i);
+		std::string fmt = std::string(bandNames[i]) + "   %+d";
+		ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+		// Range is -10..+10 on the wire: Headphones::setEqualizerCustom() clamps to that and sends
+		// value+10, and requestEqualizer() decodes byte-10. A 0..10 slider could only ever boost.
+		if (ImGui::SliderInt(id.c_str(), values[i], -10, 10, fmt.c_str()))
+		{
+			this->_eqEditPending = true;
+			this->_eqEditTime = ImGui::GetTime();
+		}
+		if (ImGui::IsItemDeactivatedAfterEdit())
+			released = true;
+	}
+	ImGui::EndDisabled();
+
+	// Debounced like the ambient slider: one write when the user lets go (or pauses), not one per step. If a
+	// command is still in flight the edit stays pending and goes out on a later frame instead of being lost.
+	if (this->_eqEditPending && (released || ImGui::GetTime() - this->_eqEditTime >= ASM_LEVEL_DEBOUNCE_SECONDS))
+	{
+		std::vector<int> bands(this->_uiEqBands.begin(), this->_uiEqBands.end());
+		int cb = this->_uiClearBass;
+		if (this->_sendFeatureCommand([this, cb, bands]() { this->_headphones.setEqualizerCustom(cb, bands); }))
+			this->_eqEditPending = false;
+	}
+
+	// Local presets use the standard 5-band layout; the WH-1000XM6's ten raw bands don't fit it.
+	if (!this->_headphones.isTenBandEqualizer())
+		this->_drawLocalPresets();
+
 	this->_endCard();
+}
+
+void CrossPlatformGUI::_drawLocalPresets()
+{
+	if (!this->_localPresetsLoaded)
+	{
+		this->_localPresetsLoaded = true;
+		std::string error;
+		if (!EqPresetStore::load(EqPresetStore::defaultStorePath(), this->_localPresets, error) || !error.empty())
+			this->_eqStatus = error;
+		std::snprintf(this->_presetPath, sizeof(this->_presetPath), "%s", EqPresetStore::defaultExportPath().c_str());
+	}
+	const bool hasUlt = this->_headphones.hasUltMode();
+	auto saveStore = [this]() {
+		std::string error;
+		if (!EqPresetStore::save(EqPresetStore::defaultStorePath(), this->_localPresets, error))
+		{
+			this->_eqStatus = error;
+			return false;
+		}
+		return true;
+	};
+
+	ImGui::Spacing();
+	ImGui::Separator();
+	ImGui::Spacing();
+	ImGui::TextUnformatted("My presets");
+
+	const float spacing = ImGui::GetStyle().ItemSpacing.x;
+	if (this->_localPresets.empty())
+	{
+		ImGui::TextDisabled("None saved yet: set the sound you like, name it, Save.");
+	}
+	else
+	{
+		if (this->_selectedLocalPreset >= (int)this->_localPresets.size())
+			this->_selectedLocalPreset = -1;
+		const char* preview = this->_selectedLocalPreset >= 0 ? this->_localPresets[this->_selectedLocalPreset].name.c_str() : "Choose a preset";
+		const float buttonsW = 150.f;
+		ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - buttonsW - spacing);
+		if (ImGui::BeginCombo("##localpresets", preview))
+		{
+			for (int i = 0; i < (int)this->_localPresets.size(); ++i)
+			{
+				std::string label = this->_localPresets[i].name + "##lp" + std::to_string(i);
+				if (ImGui::Selectable(label.c_str(), i == this->_selectedLocalPreset))
+					this->_selectedLocalPreset = i;
+			}
+			ImGui::EndCombo();
+		}
+		ImGui::SameLine();
+		ImGui::BeginDisabled(this->_selectedLocalPreset < 0);
+		if (ImGui::Button("Apply", ImVec2((buttonsW - spacing) / 2.f, 0)))
+		{
+			const EqPreset p = this->_localPresets[this->_selectedLocalPreset];
+			std::vector<int> bands(p.bands.begin(), p.bands.end());
+			int ult = hasUlt ? p.ultMode : -1;
+			// One write: Manual with the preset's bands (and its ULT setting, on headsets that have ULT).
+			if (this->_sendFeatureCommand([this, p, bands, ult]() { this->_headphones.setEqualizerCustom(p.clearBass, bands, ult); }))
+			{
+				this->_eqEditPending = false;
+				this->_uiEqPreset = 0xA0;
+				this->_uiClearBass = p.clearBass;
+				for (int i = 0; i < 5; ++i) this->_uiEqBands[i] = p.bands[i];
+				if (ult >= 0) this->_uiUltMode = ult;
+				this->_eqStatus = "Applied \"" + p.name + "\"";
+			}
+		}
+		ImGui::SameLine();
+		if (ImGui::Button("Delete", ImVec2((buttonsW - spacing) / 2.f, 0)))
+		{
+			std::string name = this->_localPresets[this->_selectedLocalPreset].name;
+			this->_localPresets.erase(this->_localPresets.begin() + this->_selectedLocalPreset);
+			this->_selectedLocalPreset = -1;
+			if (saveStore()) this->_eqStatus = "Deleted \"" + name + "\"";
+		}
+		ImGui::EndDisabled();
+	}
+
+	// Save the current sound (bands, and ULT where the headset has it) under a name.
+	const float saveW = 150.f;
+	ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - saveW - spacing);
+	ImGui::InputTextWithHint("##presetname", "Preset name", this->_presetName, sizeof(this->_presetName));
+	ImGui::SameLine();
+	if (ImGui::Button("Save current", ImVec2(saveW, 0)))
+	{
+		EqPreset p;
+		p.name = EqPresetStore::sanitizeName(this->_presetName);
+		p.clearBass = this->_uiClearBass;
+		for (int i = 0; i < 5; ++i) p.bands[i] = this->_uiEqBands[i];
+		p.ultMode = hasUlt ? this->_uiUltMode : -1;
+		if (p.name.empty())
+			this->_eqStatus = "Type a name for the preset first.";
+		else if (!EqPresetStore::upsert(this->_localPresets, p))
+			this->_eqStatus = "You can keep at most " + std::to_string(EqPresetStore::MAX_PRESETS) + " presets.";
+		else if (saveStore())
+		{
+			this->_eqStatus = "Saved \"" + p.name + "\"";
+			this->_presetName[0] = '\0';
+			for (int i = 0; i < (int)this->_localPresets.size(); ++i)
+				if (this->_localPresets[i].name == p.name) this->_selectedLocalPreset = i;
+		}
+	}
+
+	// Import / export, to share presets or move them to another computer.
+	const float ioW = 150.f;
+	ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ioW - spacing);
+	ImGui::InputText("##presetpath", this->_presetPath, sizeof(this->_presetPath));
+	ImGui::SameLine();
+	if (ImGui::Button("Import", ImVec2((ioW - spacing) / 2.f, 0)))
+	{
+		std::vector<EqPreset> imported;
+		std::vector<std::string> warnings;
+		std::string error;
+		const std::string path = EqPresetStore::expandUserPath(this->_presetPath);
+		std::error_code ec;
+		if (!std::filesystem::exists(path, ec))
+			this->_eqStatus = "No file at " + path;
+		else if (!EqPresetStore::load(path, imported, error))
+			this->_eqStatus = error;
+		else
+		{
+			size_t added = 0;
+			for (const auto& p : imported)
+				if (EqPresetStore::upsert(this->_localPresets, p)) added++;
+			if (saveStore())
+				this->_eqStatus = "Imported " + std::to_string(added) + " preset" + (added == 1 ? "" : "s")
+					+ (error.empty() ? "" : " - " + error);
+		}
+	}
+	ImGui::SameLine();
+	if (ImGui::Button("Export", ImVec2((ioW - spacing) / 2.f, 0)))
+	{
+		std::string error;
+		const std::string path = EqPresetStore::expandUserPath(this->_presetPath);
+		if (EqPresetStore::save(path, this->_localPresets, error))
+			this->_eqStatus = "Exported " + std::to_string(this->_localPresets.size()) + " presets to " + path;
+		else
+			this->_eqStatus = error;
+	}
+
+	if (!this->_eqStatus.empty())
+		ImGui::TextWrapped("%s", this->_eqStatus.c_str());
 }
 
 void CrossPlatformGUI::_drawDsee()
@@ -716,16 +916,16 @@ void CrossPlatformGUI::_sendPendingASMChanges()
 	if (this->_featureCommandFuture.valid() && this->_featureCommandFuture.ready())
 	{
 		try { this->_featureCommandFuture.get(); }
-		catch (const RecoverableException& e) { if (e.shouldDisconnect) this->_bt.disconnect(); this->_mq.addMessage(e.what()); }
-		catch (const std::exception& e) { this->_mq.addMessage(e.what()); }
-
-		if (this->_eqBandsNeedSync)
+		catch (const RecoverableException& e)
 		{
-			this->_eqBandsNeedSync = false;
-			this->_uiEqPreset = (int)(unsigned char)this->_headphones.getEqualizerPreset();
-			for (int i = 0; i < 5; ++i)
-				this->_uiEqBands[i] = this->_headphones.getEqualizerBand(i);
-			this->_uiClearBass = this->_headphones.getClearBass();
+			if (e.shouldDisconnect) this->_bt.disconnect();
+			this->_mq.addMessage(e.what());
+			this->_syncEqUIFromHeadphones();   // the write didn't land: show what the headset really has
+		}
+		catch (const std::exception& e)
+		{
+			this->_mq.addMessage(e.what());
+			this->_syncEqUIFromHeadphones();
 		}
 	}
 
